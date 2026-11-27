@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="UTF-8" />
+  <title>Stage 4</title>
+</head>
+<body>
+  <h1>Stage 4</h1>
+  <pre id="out"></pre>
+  <script>
+    // Завантажуємо список елементів з API та відображаємо його на сторінці
+    fetch('/api/items')
+      .then((r) => r.json())
+      .then((d) => { document.getElementById('out').textContent = JSON.stringify(d, null, 2); });
+  </script>
+</body>
+</html>
