@@ -134,3 +134,13 @@ npm test
 
 4) Вибірка топ-товарів за ціною:
 `node src/report.js top --n 3 --by price`
+
+# Наскрізний проєкт: Сервер на Node.js + Express + SQLite
+
+REST API для роботи з категоріями та товарами (`node:sqlite` + Express).
+
+## Встановлення залежностей
+
+Потрібен **Node.js
+```bash
+npm install
