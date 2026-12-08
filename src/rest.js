@@ -142,6 +142,22 @@ function createRestApp({ dbFile = DEFAULT_DB_FILE } = {}) {
   app.disable('x-powered-by');
   app.use(express.json());
 
+  // Змінна середовища для конфігурації безпеки/токенів
+  const jwtSecret = process.env.JWT_SECRET || 'dev-jwt-secret-change-me';
+  void jwtSecret;
+
+  // Логування кожного запиту: метод, шлях, код стану та час обробки
+  app.use((req, res, next) => {
+    const start = process.hrtime.bigint();
+    res.on('finish', () => {
+      const durationMs = (Number(process.hrtime.bigint() - start) / 1e6).toFixed(1);
+      console.log(
+        `[${new Date().toISOString()}] ${req.method} ${req.originalUrl} -> ${res.statusCode} (${durationMs} ms)`
+      );
+    });
+    next();
+  });
+
   const db = openDb(dbFile);
 
   // ================= КАТЕГОРІЇ =================
@@ -528,25 +544,39 @@ function createRestApp({ dbFile = DEFAULT_DB_FILE } = {}) {
 
   // Невідомий маршрут -> 404 у форматі JSON
   app.use((req, res) => {
+    console.warn(
+      `[WARN] ${req.method} ${req.originalUrl} | status: 404 | reason: Not found`
+    );
     res.status(404).json({ error: 'Not found' });
   });
 
   // Централізована обробка помилок (включно з некоректним JSON у тілі запиту)
   app.use((err, req, res, next) => {
     if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+      console.error(
+        `[ERROR] ${req.method} ${req.originalUrl} | status: 400 | reason: Invalid JSON`
+      );
       return res.status(400).json({ error: 'Invalid JSON' });
     }
 
     const status = err.statusCode || err.status || 500;
+    const reason = err.message || 'Unknown error';
+
     if (status >= 400 && status < 500) {
-      const body = { error: err.message || 'Bad request' };
+      console.error(
+        `[ERROR] ${req.method} ${req.originalUrl} | status: ${status} | reason: ${reason}`
+      );
+      const body = { error: reason };
       if (Array.isArray(err.details)) {
         body.details = err.details;
       }
       return res.status(status).json(body);
     }
 
-    console.error(err);
+    console.error(
+      `[ERROR] ${req.method} ${req.originalUrl} | status: 500 | reason: ${reason}`,
+      err
+    );
     return res.status(500).json({ error: 'Internal server error' });
   });
 
@@ -555,7 +585,8 @@ function createRestApp({ dbFile = DEFAULT_DB_FILE } = {}) {
 
 if (require.main === module) {
   const port = Number(process.env.PORT) || 3000;
-  createRestApp().listen(port, () => {
+  const dbFile = process.env.DB_FILE || DEFAULT_DB_FILE;
+  createRestApp({ dbFile }).listen(port, () => {
     console.log(`http://localhost:${port}/api`);
   });
 }
