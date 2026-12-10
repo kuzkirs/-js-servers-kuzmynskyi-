@@ -1,5 +1,6 @@
 const express = require('express');
 const { openDb, DEFAULT_DB_FILE } = require('./db');
+const { createAuthHelpers } = require('./auth');
 
 // Допоміжна функція для створення HTTP-помилки зі статусом та масивом details
 function createHttpError(statusCode, message, details) {
@@ -33,6 +34,30 @@ function isValidDateString(val) {
     dt.getUTCMonth() === m - 1 &&
     dt.getUTCDate() === d
   );
+}
+
+// Валідація email та пароля для реєстрації (email коректний, пароль >= 8 символів)
+function validateRegisterPayload(body) {
+  const details = [];
+  const data = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+
+  const emailRaw = typeof data.email === 'string' ? data.email.trim() : '';
+  if (!emailRaw || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailRaw)) {
+    details.push({ field: 'email', message: 'valid email is required' });
+  }
+
+  if (typeof data.password !== 'string' || data.password.length < 8) {
+    details.push({ field: 'password', message: 'password must be at least 8 characters' });
+  }
+
+  if (details.length > 0) {
+    throw createHttpError(400, 'validation failed', details);
+  }
+
+  return {
+    email: emailRaw.toLowerCase(),
+    password: data.password,
+  };
 }
 
 // Валідація назви категорії (рядок 1..50 символів)
@@ -137,14 +162,10 @@ function validateProductPayload(body, db, { partial = false } = {}) {
   return normalized;
 }
 
-function createRestApp({ dbFile = DEFAULT_DB_FILE } = {}) {
+function createRestApp({ dbFile = DEFAULT_DB_FILE, auth } = {}) {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json());
-
-  // Змінна середовища для конфігурації безпеки/токенів
-  const jwtSecret = process.env.JWT_SECRET || 'dev-jwt-secret-change-me';
-  void jwtSecret;
 
   // Логування кожного запиту: метод, шлях, код стану та час обробки
   app.use((req, res, next) => {
@@ -160,9 +181,71 @@ function createRestApp({ dbFile = DEFAULT_DB_FILE } = {}) {
 
   const db = openDb(dbFile);
 
+  // Якщо передано конфігурацію auth — активуємо маршрути автентифікації та захист змін
+  const authEnabled = Boolean(auth && auth.secret);
+  const authHelpers = authEnabled ? createAuthHelpers(db, auth) : null;
+  const guardAuth = authEnabled ? authHelpers.requireAuth : (_req, _res, next) => next();
+  const guardAdmin = authEnabled
+    ? [authHelpers.requireAuth, authHelpers.requireAdmin]
+    : [(_req, _res, next) => next()];
+
+  // ================= АВТЕНТИФІКАЦІЯ =================
+
+  if (authEnabled) {
+    // POST /api/auth/register — реєстрація користувача (201 без пароля, 400 валідація, 409 дублікат)
+    app.post('/api/auth/register', (req, res, next) => {
+      try {
+        const { email, password } = validateRegisterPayload(req.body);
+        const existing = authHelpers.findUserByEmail(email);
+        if (existing) {
+          throw createHttpError(409, 'Email already registered');
+        }
+
+        const created = authHelpers.createUser({ email, password });
+        res.status(201).json(created);
+      } catch (err) {
+        if (err?.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+          return next(createHttpError(409, 'Email already registered'));
+        }
+        next(err);
+      }
+    });
+
+    // POST /api/auth/login — вхід та видача JWT (200 { token }, 401 при невірних даних)
+    app.post('/api/auth/login', (req, res, next) => {
+      try {
+        const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+        const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+        if (!email || !password) {
+          throw createHttpError(401, 'Invalid email or password');
+        }
+
+        const user = authHelpers.findUserByEmail(email);
+        if (!user || !authHelpers.verifyPassword(password, user.password_hash)) {
+          throw createHttpError(401, 'Invalid email or password');
+        }
+
+        const token = authHelpers.issueToken(user);
+        res.status(200).json({ token });
+      } catch (err) {
+        next(err);
+      }
+    });
+
+    // GET /api/auth/me — інформація про поточного користувача за токеном (200 або 401)
+    app.get('/api/auth/me', authHelpers.requireAuth, (req, res, next) => {
+      try {
+        res.status(200).json(req.user);
+      } catch (err) {
+        next(err);
+      }
+    });
+  }
+
   // ================= КАТЕГОРІЇ =================
 
-  // GET /api/categories — масив за зростанням id
+  // GET /api/categories — масив за зростанням id (доступно без токена)
   app.get('/api/categories', (req, res, next) => {
     try {
       const rows = db.prepare('SELECT id, name FROM categories ORDER BY id ASC').all();
@@ -172,8 +255,8 @@ function createRestApp({ dbFile = DEFAULT_DB_FILE } = {}) {
     }
   });
 
-  // POST /api/categories — 201 + Location, 400 валідація, 409 дублікат
-  app.post('/api/categories', (req, res, next) => {
+  // POST /api/categories — створення категорії лише для admin (201 + Location, 400, 401, 403, 409)
+  app.post('/api/categories', ...guardAdmin, (req, res, next) => {
     try {
       const check = validateCategoryName(req.body?.name);
       if (!check.valid) {
@@ -244,8 +327,8 @@ function createRestApp({ dbFile = DEFAULT_DB_FILE } = {}) {
     }
   });
 
-  // PATCH /api/categories/:id — перейменування (200, 400, 404, 409)
-  app.patch('/api/categories/:id', (req, res, next) => {
+  // PATCH /api/categories/:id — перейменування лише для admin (200, 400, 401, 403, 404, 409)
+  app.patch('/api/categories/:id', ...guardAdmin, (req, res, next) => {
     try {
       const id = parsePositiveId(req.params.id);
       const current = db
@@ -280,8 +363,8 @@ function createRestApp({ dbFile = DEFAULT_DB_FILE } = {}) {
     }
   });
 
-  // DELETE /api/categories/:id — 204, 404, 409 (якщо в категорії є товари)
-  app.delete('/api/categories/:id', (req, res, next) => {
+  // DELETE /api/categories/:id — видалення лише для admin (204, 401, 403, 404, 409)
+  app.delete('/api/categories/:id', ...guardAdmin, (req, res, next) => {
     try {
       const id = parsePositiveId(req.params.id);
       const current = db
@@ -307,7 +390,7 @@ function createRestApp({ dbFile = DEFAULT_DB_FILE } = {}) {
 
   // ================= ТОВАРИ =================
 
-  // GET /api/products — фільтри, сортування, пагінація + X-Total-Count
+  // GET /api/products — фільтри, сортування, пагінація + X-Total-Count (доступно без токена)
   app.get('/api/products', (req, res, next) => {
     try {
       const { categoryId, minPrice, maxPrice, sort, limit, offset } = req.query;
@@ -404,8 +487,8 @@ function createRestApp({ dbFile = DEFAULT_DB_FILE } = {}) {
     }
   });
 
-  // POST /api/products — створення товару (201 + Location, 400 валідація)
-  app.post('/api/products', (req, res, next) => {
+  // POST /api/products — створення товару автентифікованим користувачем (201 + Location, 400, 401)
+  app.post('/api/products', guardAuth, (req, res, next) => {
     try {
       const normalized = validateProductPayload(req.body, db, { partial: false });
 
@@ -454,8 +537,8 @@ function createRestApp({ dbFile = DEFAULT_DB_FILE } = {}) {
     }
   });
 
-  // PUT /api/products/:id — повна заміна товару (усі поля обов'язкові)
-  app.put('/api/products/:id', (req, res, next) => {
+  // PUT /api/products/:id — повна заміна товару автентифікованим користувачем (200, 400, 401, 404)
+  app.put('/api/products/:id', guardAuth, (req, res, next) => {
     try {
       const id = parsePositiveId(req.params.id);
       const existing = db
@@ -489,8 +572,8 @@ function createRestApp({ dbFile = DEFAULT_DB_FILE } = {}) {
     }
   });
 
-  // PATCH /api/products/:id — часткове оновлення товару
-  app.patch('/api/products/:id', (req, res, next) => {
+  // PATCH /api/products/:id — часткове оновлення товару автентифікованим користувачем (200, 400, 401, 404)
+  app.patch('/api/products/:id', guardAuth, (req, res, next) => {
     try {
       const id = parsePositiveId(req.params.id);
       const existing = db
@@ -526,8 +609,8 @@ function createRestApp({ dbFile = DEFAULT_DB_FILE } = {}) {
     }
   });
 
-  // DELETE /api/products/:id — видалення товару
-  app.delete('/api/products/:id', (req, res, next) => {
+  // DELETE /api/products/:id — видалення товару автентифікованим користувачем (204, 401, 404)
+  app.delete('/api/products/:id', guardAuth, (req, res, next) => {
     try {
       const id = parsePositiveId(req.params.id);
       const existing = db.prepare('SELECT id FROM products WHERE id = ?').get(id);
@@ -583,10 +666,21 @@ function createRestApp({ dbFile = DEFAULT_DB_FILE } = {}) {
   return app;
 }
 
+// Запуск сервера з консолі з підхопленням JWT_SECRET, TOKEN_TTL та ADMIN_EMAILS зі змінних оточення
 if (require.main === module) {
   const port = Number(process.env.PORT) || 3000;
   const dbFile = process.env.DB_FILE || DEFAULT_DB_FILE;
-  createRestApp({ dbFile }).listen(port, () => {
+  const authConfig = process.env.JWT_SECRET
+    ? {
+        secret: process.env.JWT_SECRET,
+        tokenTtl: process.env.TOKEN_TTL ? Number(process.env.TOKEN_TTL) : undefined,
+        adminEmails: process.env.ADMIN_EMAILS
+          ? process.env.ADMIN_EMAILS.split(',').map((s) => s.trim()).filter(Boolean)
+          : undefined,
+      }
+    : undefined;
+
+  createRestApp({ dbFile, auth: authConfig }).listen(port, () => {
     console.log(`http://localhost:${port}/api`);
   });
 }
